@@ -1,0 +1,4 @@
+; No control binding required; a constant parameter uses the same operator.
+(pipeline
+  (oscillator :freq 440 :amplitude 0.5)
+  (gain :value 0.2))

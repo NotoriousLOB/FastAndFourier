@@ -1,14 +1,22 @@
 # Tests CMakeLists.txt
 
-# Find or fetch Google Test
-include(FetchContent)
-FetchContent_Declare(
-    googletest
-    GIT_REPOSITORY https://github.com/google/googletest.git
-    GIT_TAG v1.14.0
-)
-set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(googletest)
+# Supplied/installed/local GoogleTest first. Network is explicitly opt-in.
+if(NOT TARGET GTest::gtest)
+    find_package(GTest 1.14 CONFIG QUIET)
+endif()
+if(NOT TARGET GTest::gtest)
+    if(FETCHCONTENT_SOURCE_DIR_GOOGLETEST AND EXISTS "${FETCHCONTENT_SOURCE_DIR_GOOGLETEST}/CMakeLists.txt")
+        add_subdirectory("${FETCHCONTENT_SOURCE_DIR_GOOGLETEST}" "${CMAKE_CURRENT_BINARY_DIR}/googletest")
+    elseif(FAF_FETCH_TEST_DEPS)
+        include(FetchContent)
+        FetchContent_Declare(googletest GIT_REPOSITORY https://github.com/google/googletest.git
+            GIT_TAG f8d7d77c06936315286eb55f8de22cd23c188571 GIT_SHALLOW FALSE)
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+        FetchContent_MakeAvailable(googletest)
+    else()
+        message(FATAL_ERROR "BUILD_TESTS requires GTest::gtest, installed GTest 1.14, FETCHCONTENT_SOURCE_DIR_GOOGLETEST, or FAF_FETCH_TEST_DEPS=ON")
+    endif()
+endif()
 
 # Enable testing
 enable_testing()

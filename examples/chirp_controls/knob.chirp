@@ -1,0 +1,5 @@
+; External host cells hz and level are retained by this program.
+; slew is a time constant in seconds; phase remains continuous on retuning.
+(pipeline
+  (oscillator :freq @hz :slew 0.01)
+  (gain :value @level :slew 0.02))

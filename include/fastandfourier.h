@@ -9,7 +9,7 @@
  * - Multiple precision levels (FP8, FP16, FP32, FP64)
  * - Comprehensive transform support (FFT, DCT, DST, STFT, MDCT, DWT, CWT)
  * 
- * @version 1.2.0
+ * @version 1.3.0
  * @author adri4n <yo@adri4n.net>
  * @license MIT
  */
@@ -43,9 +43,9 @@ extern "C" {
 
 /* Version information */
 #define FASTANDFOURIER_VERSION_MAJOR 1
-#define FASTANDFOURIER_VERSION_MINOR 2
+#define FASTANDFOURIER_VERSION_MINOR 3
 #define FASTANDFOURIER_VERSION_PATCH 0
-#define FASTANDFOURIER_VERSION_STRING "1.2.0"
+#define FASTANDFOURIER_VERSION_STRING "1.3.0"
 
 /* Public utility macros */
 #define FAF_GET_OP(packed)      ((uint8_t)((packed) & 0xFF))
@@ -223,7 +223,7 @@ typedef enum {
 #define FAF_CWT_FLAG_INCLUDE_LOWPASS  0x0001u /**< Residual φ fills the DC hole (default) */
 #define FAF_CWT_FLAG_ALLOW_UNTILED    0x0002u /**< Create even if LP certification fails */
 #define FAF_CWT_FLAG_VALIDATE_STRICT  0x0020u /**< Fail create on LP/wrap failure (default) */
-/* Reserved; ignored in 1.2.0 (SSQ / alternative output layouts). */
+/* Reserved; currently ignored (SSQ / alternative output layouts). */
 #define FAF_CWT_FLAG_FIXED_LOWPASS    0x0004u
 #define FAF_CWT_FLAG_KEEP_SPECTRUM    0x0008u
 #define FAF_CWT_FLAG_REAL_OUTPUT      0x0010u
@@ -1002,7 +1002,11 @@ int faf_execute_f64(const faf_transform *t,
 #ifdef FAF_HAS_FP16
     /* _Float16 is a C extension; skip for C++ */
     #ifndef __cplusplus
+#if defined(__GNUC__) || defined(__clang__)
+        __extension__ typedef _Float16 faf_f16_t;
+#else
         typedef _Float16 faf_f16_t;
+#endif
         int faf_execute_f16(const faf_transform *t,
                                faf_f16_t *FAF_RESTRICT out,
                                const faf_f16_t *FAF_RESTRICT in);

@@ -16,6 +16,10 @@
 
 #include "chirp.h"
 #include "faf.h"
+#include "chirp_runtime_internal.h"
+#include "chirp_parser.h"
+#include <limits.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,80 +43,6 @@ typedef struct {
 chirp_builtin chirp_table[CHIRP_MAX_BUILTINS];
 int g_chirp_count = 0;
 static int chirp_initialized = 0;
-
-/* Token types for the lexer */
-typedef enum {
-    CHIRP_TOK_LPAREN,      /* ( */
-    CHIRP_TOK_RPAREN,      /* ) */
-    CHIRP_TOK_KEYWORD,     /* :size, :predict, etc. */
-    CHIRP_TOK_SYMBOL,      /* fft, twiddle, gaussian, etc. */
-    CHIRP_TOK_NUMBER,      /* 1024, 4, etc. */
-    CHIRP_TOK_STRING,      /* "hello" */
-    CHIRP_TOK_EOF,         /* end of input */
-    CHIRP_TOK_ERROR        /* lexical error */
-} chirp_token_type;
-
-/* Token structure */
-typedef struct {
-    chirp_token_type type;
-    char *text;            /* Raw text */
-    int value;             /* For integers */
-    double fvalue;         /* For floats */
-    int line;
-    int col;
-} chirp_token;
-
-/* Lexer state */
-typedef struct {
-    const char *src;
-    size_t pos;
-    size_t len;
-    int line;
-    int col;
-} chirp_lexer;
-
-/* AST Node types */
-typedef enum {
-    CHIRP_NODE_PIPELINE,   /* (pipeline ...) */
-    CHIRP_NODE_FFT,        /* (fft :size N) */
-    CHIRP_NODE_RFFT,       /* (rfft :size N) */
-    CHIRP_NODE_IRFFT,      /* (irfft :size N) */
-    CHIRP_NODE_SPECTRAL,   /* (spectral name) */
-    CHIRP_NODE_BANDPASS,   /* (bandpass :lo :hi) */
-    CHIRP_NODE_MULSPEC,    /* (mul-spectrum) */
-    CHIRP_NODE_CONJ,       /* conj */
-    CHIRP_NODE_TWIDDLE,    /* twiddle */
-    CHIRP_NODE_BFLY,       /* (bfly N) */
-    CHIRP_NODE_LIFT,       /* (lift :predict X :update Y) */
-    CHIRP_NODE_CUSTOM,     /* (custom name) */
-    CHIRP_NODE_REDUCE,     /* reduce-sum, reduce-max, etc. */
-    CHIRP_NODE_DWT,        /* (dwt :family haar :size N :levels L) */
-    CHIRP_NODE_IDWT,       /* (idwt ...) */
-    CHIRP_NODE_THRESHOLD,  /* (threshold :mode soft :lambda x) */
-    CHIRP_NODE_CWT,        /* (cwt :n N :wavelet morse ...) */
-    CHIRP_NODE_ICWT,       /* (icwt :n N ...) */
-    CHIRP_NODE_LITERAL,    /* number or symbol */
-    CHIRP_NODE_LIST,       /* generic list */
-    CHIRP_NODE_INVERSE,    /* (inverse) or (inverse NAME) */
-    CHIRP_NODE_LET,        /* (let NAME expr [body…]) */
-    CHIRP_NODE_BIND,       /* (bind NAME :h … :g …) */
-    CHIRP_NODE_PROG        /* implicit begin of top-level forms */
-} chirp_node_type;
-
-/* AST Node */
-typedef struct chirp_node {
-    chirp_node_type type;
-    char *sym;             /* Symbol name */
-    int value;             /* Integer value */
-    double fvalue;         /* Floating value */
-    struct chirp_node **children;
-    int n_children;
-    int cap_children;
-    /* Keyword arguments (Smalltalk-style) */
-    char **kw_names;
-    struct chirp_node **kw_values;
-    int n_kw;
-} chirp_node;
 
 /* --- Scope (lexical let-bindings for (let NAME expr) / (inverse NAME)) --- */
 
@@ -209,8 +139,10 @@ int chirp_register_vector(const char *name, const float *data, int len) {
     chirp_vec *v = chirp_lookup_vector(name);
     if (!v) {
         if (g_n_vecs >= CHIRP_MAX_VECS) return -1;
+        char *copy=strdup(name);
+        if (!copy) return -1;
         v = &g_vecs[g_n_vecs++];
-        v->name = strdup(name);
+        v->name = copy;
     }
     v->data = data;
     v->len = len;
@@ -224,8 +156,10 @@ int chirp_register_taps(const char *name,
     chirp_tapset *ts = chirp_lookup_taps(name);
     if (!ts) {
         if (g_n_taps >= CHIRP_MAX_TAPSETS) return -1;
+        char *copy=strdup(name);
+        if (!copy) return -1;
         ts = &g_taps[g_n_taps++];
-        ts->name = strdup(name);
+        ts->name = copy;
     }
     ts->h = h;
     ts->g = g;
@@ -237,10 +171,6 @@ int chirp_register_taps(const char *name,
 }
 
 /* Forward declarations */
-static chirp_token chirp_lexer_next(chirp_lexer *lex);
-static chirp_node* chirp_parse_expr(chirp_lexer *lex);
-static void chirp_node_free(chirp_node *node);
-static faf_inst chirp_compile_node(chirp_node *node, faf_transform *t, int *inst_count);
 
 /* Initialize builtin registry */
 static void chirp_init_builtins(void) {
@@ -289,10 +219,20 @@ const char* chirp_builtin_name(int idx) {
     return chirp_table[idx].name;
 }
 
+/* Legacy exported addresses retain the existing POSIX/GNU object-pointer ABI.
+ * Native audio programs use typed callbacks and never take this path. */
+static void *chirp_legacy_address(void (*function)(void)) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __extension__ (void *)function;
+#else
+    return (void *)function;
+#endif
+}
+
 /* Public API: Return the function pointer of a registered builtin by index */
 void* chirp_builtin_fn(int idx) {
     if (idx < 0 || idx >= g_chirp_count) return NULL;
-    return (void*)chirp_table[idx].fn;
+    return chirp_legacy_address(chirp_table[idx].fn);
 }
 
 /* Public API: Return the number of registered builtins (alias for chirp_count) */
@@ -325,6 +265,7 @@ int chirp_register(const char *name, void (*fn)(void)) {
     }
 
     chirp_table[g_chirp_count].name = strdup(name);
+    if (!chirp_table[g_chirp_count].name) return -1;
     chirp_table[g_chirp_count].fn = fn;
     chirp_table[g_chirp_count].fn_f64 = NULL;
     chirp_table[g_chirp_count].kind = CHIRP_KIND_UNARY;
@@ -392,17 +333,18 @@ int chirp_builtin_kind(int idx) {
 
 /* Public API: Return the function pointer for a builtin, selecting the
  * precision-appropriate variant (e.g. sin_f32 vs sin_f64) when available. */
-void* chirp_builtin_fn_for_precision(int idx, faf_precision precision) {
+typedef void (*chirp_legacy_function)(void);
+static chirp_legacy_function chirp_select_builtin(int idx, faf_precision precision) {
     if (idx < 0 || idx >= g_chirp_count) return NULL;
     if (precision == FAF_PREC_FP64 && chirp_table[idx].fn_f64)
-        return (void *)chirp_table[idx].fn_f64;
+        return chirp_table[idx].fn_f64;
 
     const char *name = chirp_builtin_name(idx);
     if (!name) return NULL;
 
     /* If the registered name already carries a precision suffix, use it. */
     if (strstr(name, "_f32") || strstr(name, "_f64")) {
-        return chirp_builtin_fn(idx);
+        return chirp_table[idx].fn;
     }
 
     /* Bare alias: try to find the variant matching the transform precision. */
@@ -411,11 +353,15 @@ void* chirp_builtin_fn_for_precision(int idx, faf_precision precision) {
     int n = snprintf(suffixed, sizeof(suffixed), "%s%s", name, suffix);
     if (n > 0 && (size_t)n < sizeof(suffixed)) {
         int new_idx = chirp_lookup_builtin(suffixed);
-        if (new_idx >= 0) return chirp_builtin_fn(new_idx);
+        if (new_idx >= 0) return chirp_table[new_idx].fn;
     }
 
     /* Fallback: return the original registered function. */
-    return chirp_builtin_fn(idx);
+    return chirp_table[idx].fn;
+}
+
+void *chirp_builtin_fn_for_precision(int idx, faf_precision precision) {
+    return chirp_legacy_address(chirp_select_builtin(idx,precision));
 }
 
 void chirp_apply_split_f32(const faf_transform *t, uint32_t a0, uint32_t a1,
@@ -447,7 +393,7 @@ void chirp_apply_split_f32(const faf_transform *t, uint32_t a0, uint32_t a1,
     }
     int idx = (int)a0;
     int kind = chirp_builtin_kind(idx);
-    void *fn = chirp_builtin_fn_for_precision(idx, FAF_PREC_FP32);
+    chirp_legacy_function fn = chirp_select_builtin(idx, FAF_PREC_FP32);
     void *ctx = chirp_builtin_ctx(idx);
     if (!fn) return;
     if (kind == CHIRP_KIND_UNARY) {
@@ -499,7 +445,7 @@ void chirp_apply_split_f64(const faf_transform *t, uint32_t a0, uint32_t a1,
     }
     int idx = (int)a0;
     int kind = chirp_builtin_kind(idx);
-    void *fn = chirp_builtin_fn_for_precision(idx, FAF_PREC_FP64);
+    chirp_legacy_function fn = chirp_select_builtin(idx, FAF_PREC_FP64);
     void *ctx = chirp_builtin_ctx(idx);
     if (!fn) return;
     if (kind == CHIRP_KIND_UNARY) {
@@ -525,419 +471,6 @@ void chirp_apply_split_f64(const faf_transform *t, uint32_t a0, uint32_t a1,
     }
 }
 
-/* Create a lexer */
-static chirp_lexer chirp_lexer_new(const char *src) {
-    chirp_lexer lex = {
-        .src = src,
-        .pos = 0,
-        .len = strlen(src),
-        .line = 1,
-        .col = 1
-    };
-    return lex;
-}
-
-/* Get current char */
-static char chirp_lexer_peek(chirp_lexer *lex) {
-    if (lex->pos >= lex->len) return '\0';
-    return lex->src[lex->pos];
-}
-
-/* Advance and return char */
-static char chirp_lexer_advance(chirp_lexer *lex) {
-    if (lex->pos >= lex->len) return '\0';
-    char c = lex->src[lex->pos];
-    lex->pos++;
-    if (c == '\n') {
-        lex->line++;
-        lex->col = 1;
-    } else {
-        lex->col++;
-    }
-    return c;
-}
-
-/* Skip whitespace and comments */
-static void chirp_lexer_skip_ws(chirp_lexer *lex) {
-    while (1) {
-        char c = chirp_lexer_peek(lex);
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            chirp_lexer_advance(lex);
-        } else if (c == ';') {
-            /* Line comment */
-            while (chirp_lexer_peek(lex) != '\n' && chirp_lexer_peek(lex) != '\0') {
-                chirp_lexer_advance(lex);
-            }
-        } else {
-            break;
-        }
-    }
-}
-
-/* Read a symbol/keyword */
-static char* chirp_lexer_read_symbol(chirp_lexer *lex, int *is_keyword) {
-    size_t start = lex->pos;
-    *is_keyword = (chirp_lexer_peek(lex) == ':');
-    
-    if (*is_keyword) {
-        chirp_lexer_advance(lex); /* skip : */
-    }
-    
-    while (isalnum(chirp_lexer_peek(lex)) || 
-           chirp_lexer_peek(lex) == '-' || 
-           chirp_lexer_peek(lex) == '_' ||
-           chirp_lexer_peek(lex) == '?') {
-        chirp_lexer_advance(lex);
-    }
-    
-    size_t len = lex->pos - start - (*is_keyword ? 1 : 0);
-    char *sym = malloc(len + 1);
-    strncpy(sym, lex->src + start + (*is_keyword ? 1 : 0), len);
-    sym[len] = '\0';
-    return sym;
-}
-
-/* Read a number (integer or floating). Sets *out_int and *out_dbl. */
-static void chirp_lexer_read_number(chirp_lexer *lex, int *out_int, double *out_dbl) {
-    int sign = 1;
-    if (chirp_lexer_peek(lex) == '-') {
-        sign = -1;
-        chirp_lexer_advance(lex);
-    }
-    double val = 0.0;
-    while (isdigit(chirp_lexer_peek(lex))) {
-        val = val * 10.0 + (double)(chirp_lexer_advance(lex) - '0');
-    }
-    if (chirp_lexer_peek(lex) == '.') {
-        chirp_lexer_advance(lex);
-        double place = 0.1;
-        while (isdigit(chirp_lexer_peek(lex))) {
-            val += place * (double)(chirp_lexer_advance(lex) - '0');
-            place *= 0.1;
-        }
-    }
-    val *= (double)sign;
-    *out_dbl = val;
-    *out_int = (int)val;
-}
-
-/* Get next token */
-static chirp_token chirp_lexer_next(chirp_lexer *lex) {
-    chirp_lexer_skip_ws(lex);
-    
-    chirp_token tok = {0};
-    tok.line = lex->line;
-    tok.col = lex->col;
-    
-    char c = chirp_lexer_peek(lex);
-    
-    if (c == '\0') {
-        tok.type = CHIRP_TOK_EOF;
-        tok.text = strdup("<eof>");
-    } else if (c == '(') {
-        tok.type = CHIRP_TOK_LPAREN;
-        tok.text = strdup("(");
-        chirp_lexer_advance(lex);
-    } else if (c == ')') {
-        tok.type = CHIRP_TOK_RPAREN;
-        tok.text = strdup(")");
-        chirp_lexer_advance(lex);
-    } else if (c == ':') {
-        /* Keyword like :size, :predict */
-        tok.type = CHIRP_TOK_KEYWORD;
-        int dummy;
-        tok.text = chirp_lexer_read_symbol(lex, &dummy);
-    } else if (isdigit(c) || (c == '-' && lex->pos + 1 < lex->len &&
-                              (isdigit(lex->src[lex->pos + 1]) ||
-                               lex->src[lex->pos + 1] == '.'))) {
-        tok.type = CHIRP_TOK_NUMBER;
-        chirp_lexer_read_number(lex, &tok.value, &tok.fvalue);
-        char buf[64];
-        snprintf(buf, sizeof(buf), "%.8g", tok.fvalue);
-        tok.text = strdup(buf);
-    } else if (isalpha(c) || c == '-' || c == '_' || c == '*') {
-        /* Symbol */
-        int is_kw = 0;
-        tok.type = CHIRP_TOK_SYMBOL;
-        tok.text = chirp_lexer_read_symbol(lex, &is_kw);
-    } else {
-        tok.type = CHIRP_TOK_ERROR;
-        char buf[2] = {c, '\0'};
-        tok.text = strdup(buf);
-        chirp_lexer_advance(lex);
-    }
-    
-    return tok;
-}
-
-/* Free a token */
-static void chirp_token_free(chirp_token *tok) {
-    free(tok->text);
-    tok->text = NULL;
-}
-
-/* Create a new AST node */
-static chirp_node* chirp_node_new(chirp_node_type type) {
-    chirp_node *node = calloc(1, sizeof(chirp_node));
-    node->type = type;
-    node->cap_children = 4;
-    node->children = calloc(node->cap_children, sizeof(chirp_node*));
-    return node;
-}
-
-/* Add child to node */
-static void chirp_node_add_child(chirp_node *parent, chirp_node *child) {
-    if (parent->n_children >= parent->cap_children) {
-        parent->cap_children *= 2;
-        parent->children = realloc(parent->children, 
-                                   parent->cap_children * sizeof(chirp_node*));
-    }
-    parent->children[parent->n_children++] = child;
-}
-
-/* Add keyword argument (Smalltalk-style) */
-static void chirp_node_add_kwarg(chirp_node *node, const char *name, chirp_node *value) {
-    if (node->n_kw == 0) {
-        node->kw_names = calloc(8, sizeof(char*));
-        node->kw_values = calloc(8, sizeof(chirp_node*));
-    }
-    /* Simple fixed array for now */
-    if (node->n_kw < 8) {
-        node->kw_names[node->n_kw] = strdup(name);
-        node->kw_values[node->n_kw] = value;
-        node->n_kw++;
-    }
-}
-
-/* Get keyword argument value */
-static chirp_node* chirp_node_get_kwarg(chirp_node *node, const char *name) {
-    for (int i = 0; i < node->n_kw; i++) {
-        if (strcmp(node->kw_names[i], name) == 0) {
-            return node->kw_values[i];
-        }
-    }
-    return NULL;
-}
-
-/* Free an AST node */
-static void chirp_node_free(chirp_node *node) {
-    if (!node) return;
-    free(node->sym);
-    for (int i = 0; i < node->n_children; i++) {
-        chirp_node_free(node->children[i]);
-    }
-    free(node->children);
-    for (int i = 0; i < node->n_kw; i++) {
-        free(node->kw_names[i]);
-        chirp_node_free(node->kw_values[i]);
-    }
-    free(node->kw_names);
-    free(node->kw_values);
-    free(node);
-}
-
-/* Parse an expression */
-static chirp_node* chirp_parse_expr(chirp_lexer *lex) {
-    chirp_token tok = chirp_lexer_next(lex);
-    chirp_node *node = NULL;
-    
-    switch (tok.type) {
-        case CHIRP_TOK_LPAREN: {
-            /* List expression: (operator args...) */
-            chirp_token op = chirp_lexer_next(lex);
-            if (op.type != CHIRP_TOK_SYMBOL && op.type != CHIRP_TOK_KEYWORD) {
-                fprintf(stderr, "Chirp: expected symbol after '('\n");
-                chirp_token_free(&op);
-                chirp_token_free(&tok);
-                return NULL;
-            }
-            
-            /* Determine node type from operator */
-            if (strcmp(op.text, "pipeline") == 0) {
-                node = chirp_node_new(CHIRP_NODE_PIPELINE);
-            } else if (strcmp(op.text, "fft") == 0 || strcmp(op.text, "ifft") == 0) {
-                node = chirp_node_new(CHIRP_NODE_FFT);
-                if (strcmp(op.text, "ifft") == 0)
-                    node->value = 1; /* inverse */
-            } else if (strcmp(op.text, "rfft") == 0) {
-                node = chirp_node_new(CHIRP_NODE_RFFT);
-            } else if (strcmp(op.text, "irfft") == 0) {
-                node = chirp_node_new(CHIRP_NODE_IRFFT);
-            } else if (strcmp(op.text, "spectral") == 0) {
-                node = chirp_node_new(CHIRP_NODE_SPECTRAL);
-            } else if (strcmp(op.text, "bandpass") == 0) {
-                node = chirp_node_new(CHIRP_NODE_BANDPASS);
-            } else if (strcmp(op.text, "mul-spectrum") == 0) {
-                node = chirp_node_new(CHIRP_NODE_MULSPEC);
-            } else if (strcmp(op.text, "conj") == 0) {
-                node = chirp_node_new(CHIRP_NODE_CONJ);
-            } else if (strcmp(op.text, "bfly") == 0) {
-                node = chirp_node_new(CHIRP_NODE_BFLY);
-            } else if (strcmp(op.text, "lift") == 0) {
-                node = chirp_node_new(CHIRP_NODE_LIFT);
-            } else if (strcmp(op.text, "custom") == 0) {
-                node = chirp_node_new(CHIRP_NODE_CUSTOM);
-            } else if (strcmp(op.text, "dwt") == 0) {
-                node = chirp_node_new(CHIRP_NODE_DWT);
-            } else if (strcmp(op.text, "idwt") == 0) {
-                node = chirp_node_new(CHIRP_NODE_IDWT);
-            } else if (strcmp(op.text, "threshold") == 0) {
-                node = chirp_node_new(CHIRP_NODE_THRESHOLD);
-            } else if (strcmp(op.text, "cwt") == 0) {
-                node = chirp_node_new(CHIRP_NODE_CWT);
-            } else if (strcmp(op.text, "icwt") == 0) {
-                node = chirp_node_new(CHIRP_NODE_ICWT);
-            } else if (strcmp(op.text, "inverse") == 0) {
-                node = chirp_node_new(CHIRP_NODE_INVERSE);
-            } else if (strcmp(op.text, "let") == 0) {
-                node = chirp_node_new(CHIRP_NODE_LET);
-            } else if (strcmp(op.text, "bind") == 0) {
-                node = chirp_node_new(CHIRP_NODE_BIND);
-            } else {
-                node = chirp_node_new(CHIRP_NODE_LIST);
-                node->sym = strdup(op.text);
-            }
-            
-            chirp_token_free(&op);
-            
-            /* Parse arguments */
-            while (1) {
-                chirp_lexer_skip_ws(lex);
-                char c = chirp_lexer_peek(lex);
-                if (c == ')') {
-                    chirp_lexer_advance(lex);
-                    break;
-                }
-                if (c == '\0') {
-                    faf_set_error("Chirp: unexpected EOF");
-                    fprintf(stderr, "Chirp: unexpected EOF\n");
-                    break;
-                }
-                
-                /* Check for keyword argument */
-                if (c == ':') {
-                    int dummy;
-                    char *kw_name = chirp_lexer_read_symbol(lex, &dummy);
-                    chirp_lexer_skip_ws(lex);
-                    char next = chirp_lexer_peek(lex);
-                    chirp_node *kw_value;
-                    /* Bare flags such as :bluestein take no value. */
-                    if (next == ')' || next == ':' || next == '\0') {
-                        kw_value = chirp_node_new(CHIRP_NODE_LITERAL);
-                        kw_value->value = 1;
-                        kw_value->sym = strdup("true");
-                    } else {
-                        kw_value = chirp_parse_expr(lex);
-                    }
-                    if (kw_value) {
-                        chirp_node_add_kwarg(node, kw_name, kw_value);
-                    }
-                    free(kw_name);
-                } else {
-                    chirp_node *child = chirp_parse_expr(lex);
-                    if (child) {
-                        chirp_node_add_child(node, child);
-                    }
-                }
-            }
-            break;
-        }
-        
-        case CHIRP_TOK_SYMBOL: {
-            /* Bare symbol - check for registered builtins first */
-            if (strcmp(tok.text, "twiddle") == 0) {
-                node = chirp_node_new(CHIRP_NODE_TWIDDLE);
-            } else if (strcmp(tok.text, "conj") == 0) {
-                node = chirp_node_new(CHIRP_NODE_CONJ);
-            } else if (strcmp(tok.text, "reduce-sum") == 0) {
-                node = chirp_node_new(CHIRP_NODE_REDUCE);
-                node->sym = strdup("sum");
-            } else if (strcmp(tok.text, "reduce-max") == 0) {
-                node = chirp_node_new(CHIRP_NODE_REDUCE);
-                node->sym = strdup("max");
-            } else if (strcmp(tok.text, "reduce-min") == 0) {
-                node = chirp_node_new(CHIRP_NODE_REDUCE);
-                node->sym = strdup("min");
-            } else if (chirp_lookup_builtin(tok.text) >= 0) {
-                /* Registered builtin function - first class! */
-                node = chirp_node_new(CHIRP_NODE_CUSTOM);
-                node->sym = strdup(tok.text);
-            } else {
-                node = chirp_node_new(CHIRP_NODE_LITERAL);
-                node->sym = strdup(tok.text);
-            }
-            break;
-        }
-        
-        case CHIRP_TOK_NUMBER: {
-            node = chirp_node_new(CHIRP_NODE_LITERAL);
-            node->value = tok.value;
-            node->fvalue = tok.fvalue;
-            break;
-        }
-        
-        default:
-            fprintf(stderr, "Chirp: unexpected token '%s' at line %d\n", 
-                    tok.text, tok.line);
-            break;
-    }
-    
-    chirp_token_free(&tok);
-    return node;
-}
-
-/* Print AST for debugging */
-static void chirp_node_print(chirp_node *node, int indent) {
-    if (!node) return;
-    
-    for (int i = 0; i < indent; i++) printf("  ");
-    
-    switch (node->type) {
-        case CHIRP_NODE_PIPELINE: printf("(pipeline"); break;
-        case CHIRP_NODE_FFT: printf("(fft"); break;
-        case CHIRP_NODE_RFFT: printf("(rfft"); break;
-        case CHIRP_NODE_IRFFT: printf("(irfft"); break;
-        case CHIRP_NODE_SPECTRAL: printf("(spectral"); break;
-        case CHIRP_NODE_BANDPASS: printf("(bandpass"); break;
-        case CHIRP_NODE_MULSPEC: printf("(mul-spectrum"); break;
-        case CHIRP_NODE_CONJ: printf("conj"); break;
-        case CHIRP_NODE_TWIDDLE: printf("twiddle"); break;
-        case CHIRP_NODE_BFLY: printf("(bfly"); break;
-        case CHIRP_NODE_LIFT: printf("(lift"); break;
-        case CHIRP_NODE_CUSTOM: printf("(custom"); break;
-        case CHIRP_NODE_REDUCE: printf("(reduce-%s", node->sym ? node->sym : "?"); break;
-        case CHIRP_NODE_LITERAL: 
-            if (node->sym) printf("'%s'", node->sym);
-            else printf("%d", node->value);
-            break;
-        case CHIRP_NODE_LIST: printf("(%s", node->sym ? node->sym : "list"); break;
-    }
-    
-    /* Print keyword args */
-    for (int i = 0; i < node->n_kw; i++) {
-        printf(" :%s ", node->kw_names[i]);
-        chirp_node_print(node->kw_values[i], 0);
-    }
-    
-    /* Print children */
-    if (node->n_children > 0) {
-        printf("\n");
-        for (int i = 0; i < node->n_children; i++) {
-            chirp_node_print(node->children[i], indent + 1);
-        }
-        for (int i = 0; i < indent; i++) printf("  ");
-    }
-    
-    if (node->n_children > 0 || node->type == CHIRP_NODE_PIPELINE ||
-        node->type == CHIRP_NODE_FFT || node->type == CHIRP_NODE_BFLY ||
-        node->type == CHIRP_NODE_LIFT || node->type == CHIRP_NODE_CUSTOM ||
-        node->type == CHIRP_NODE_LIST) {
-        printf(")");
-    }
-    printf("\n");
-}
-
-/* Helper to emit an instruction */
 static void chirp_emit_inst(faf_transform *t, faf_inst inst, int *inst_count) {
     if (t->code && *inst_count < CHIRP_MAX_INST) {
         t->code[*inst_count] = inst;
@@ -1199,25 +732,6 @@ static chirp_node *chirp_program_main(chirp_node *n) {
         return main;
     }
     return n;
-}
-
-static chirp_node *chirp_parse_program(chirp_lexer *lex) {
-    chirp_node *first = chirp_parse_expr(lex);
-    if (!first) return NULL;
-    chirp_lexer_skip_ws(lex);
-    if (chirp_lexer_peek(lex) == '\0')
-        return first;
-    chirp_node *prog = chirp_node_new(CHIRP_NODE_PROG);
-    chirp_node_add_child(prog, first);
-    while (1) {
-        chirp_lexer_skip_ws(lex);
-        if (chirp_lexer_peek(lex) == '\0')
-            break;
-        chirp_node *n = chirp_parse_expr(lex);
-        if (!n) break;
-        chirp_node_add_child(prog, n);
-    }
-    return prog;
 }
 
 static void chirp_compile_node_emit(chirp_node *node, faf_transform *t, int *inst_count,
@@ -2055,23 +1569,104 @@ static faf_transform *chirp_compile_spectral_pipeline(chirp_node *ast,
 }
 
 /* Public API: Compile a Chirp program */
+/* A legacy operation cannot silently consume an unknown symbol or discard
+ * arguments. Symbol resolution remains the existing lexical let mechanism. */
+static int chirp_legacy_no_dynamic(chirp_node *n) {
+    if (n->type == CHIRP_NODE_CONTROL || n->type == CHIRP_NODE_STRING) {
+        faf_set_error("Chirp %d:%d: control/string values require the native program API", n->line,
+                      n->column);
+        return -1;
+    }
+    for (int i = 0; i < n->n_children; ++i)
+        if (chirp_legacy_no_dynamic(n->children[i]))
+            return -1;
+    for (int i = 0; i < n->n_kw; ++i) {
+        chirp_node *v = n->kw_values[i];
+        if (chirp_legacy_no_dynamic(v))
+            return -1;
+        const char *name = n->kw_names[i];
+        if (!strcmp(name, "size") || !strcmp(name, "n") || !strcmp(name, "levels") ||
+            !strcmp(name, "lo") || !strcmp(name, "hi")) {
+            if (!v->numeric || v->fvalue < INT_MIN || v->fvalue > INT_MAX ||
+                trunc(v->fvalue) != v->fvalue) {
+                faf_set_error("Chirp %d:%d: :%s requires an integer in int range", v->line,
+                              v->column, name);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+static int chirp_legacy_validate(chirp_node *n, chirp_scope *scope, unsigned depth) {
+    if (depth > 128) {
+        faf_set_error("Chirp: cyclic or excessively nested lexical binding");
+        return -1;
+    }
+    if (n->type == CHIRP_NODE_PIPELINE || n->type == CHIRP_NODE_PROG) {
+        if (!n->n_children) {
+            faf_set_error("Chirp: empty program/pipeline");
+            return -1;
+        }
+        for (int i = 0; i < n->n_children; ++i)
+            if (chirp_legacy_validate(n->children[i], scope, depth + 1))
+                return -1;
+        return 0;
+    }
+    if (n->type == CHIRP_NODE_LET) {
+        if (n->n_children < 2 || !chirp_let_name(n)) {
+            faf_set_error("Chirp: let requires NAME and expression");
+            return -1;
+        }
+        for (int i = 1; i < n->n_children; ++i)
+            if (chirp_legacy_validate(n->children[i], scope, depth + 1))
+                return -1;
+        return 0;
+    }
+    if (n->type == CHIRP_NODE_LITERAL || n->type == CHIRP_NODE_LIST ||
+        n->type == CHIRP_NODE_CUSTOM) {
+        chirp_node *resolved = chirp_resolve(n, scope);
+        if (resolved != n)
+            return chirp_legacy_validate(resolved, scope, depth + 1);
+        const char *name = n->sym;
+        if (n->type == CHIRP_NODE_CUSTOM && !name && n->n_children == 1)
+            name = n->children[0]->sym;
+        faf_wavelet_family family;
+        if (!name ||
+            (chirp_lookup_builtin(name) < 0 && faf_wavelet_from_name(name, &family) != 0)) {
+            faf_set_error("Chirp %d:%d: unknown operation '%s'", n->line, n->column,
+                          name ? name : "?");
+            return -1;
+        }
+        int arity = n->type == CHIRP_NODE_CUSTOM && !n->sym ? 1 : 0;
+        if (n->n_children != arity || n->n_kw) {
+            faf_set_error("Chirp %d:%d: builtin '%s' accepts no arguments", n->line, n->column,
+                          name);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 faf_transform* chirp_compile(const char *source) {
-    if (!source) return NULL;
+    faf_clear_error();
+    if (!source) { faf_set_error("Chirp: source is NULL"); return NULL; }
     
     chirp_init_builtins();
     
     /* Parse the source (one form, or several top-level lets + a body). */
     chirp_lexer lex = chirp_lexer_new(source);
+    lex.builtin_lookup=chirp_lookup_builtin;
     chirp_node *ast = chirp_parse_program(&lex);
     
     if (!ast) {
-        faf_set_error("Chirp: failed to parse program");
-        fprintf(stderr, "Chirp: failed to parse program\n");
+        faf_set_error("%s",lex.error_message[0]?lex.error_message:"Chirp: failed to parse program");
         return NULL;
     }
 
     chirp_scope *scope = chirp_scope_push(NULL);
+    if (!scope) { chirp_node_free(ast); faf_set_error("Chirp: scope allocation failed"); return NULL; }
     chirp_bind_lets(ast, scope);
+    if (chirp_legacy_no_dynamic(ast)||chirp_legacy_validate(ast,scope,0)) { chirp_scope_pop(scope); chirp_node_free(ast); return NULL; }
     if (chirp_eval_binds(ast) != 0) {
         chirp_scope_pop(scope);
         chirp_node_free(ast);
@@ -2160,6 +1755,7 @@ faf_transform* chirp_compile(const char *source) {
 
     /* Create transform */
     faf_transform *t = calloc(1, sizeof(faf_transform));
+    if (!t) { chirp_scope_pop(scope); chirp_node_free(ast); faf_set_error("Chirp: transform allocation failed"); return NULL; }
     t->precision = FAF_PREC_FP32;
     t->n = 0; /* filled in by (fft/:dwt :size) or defaulted after the first pass */
 
@@ -2171,7 +1767,7 @@ faf_transform* chirp_compile(const char *source) {
     if (faf_get_error() && faf_get_error()[0] != '\0') {
         chirp_scope_pop(scope);
         chirp_node_free(ast);
-        free(t);
+        faf_destroy_transform(t);
         return NULL;
     }
     if (t->n == 0) t->n = 64;
@@ -2188,7 +1784,7 @@ faf_transform* chirp_compile(const char *source) {
         fprintf(stderr, "Chirp: failed to allocate instruction array\n");
         chirp_scope_pop(scope);
         chirp_node_free(ast);
-        free(t);
+        faf_destroy_transform(t);
         return NULL;
     }
     

@@ -1,0 +1,21 @@
+@PACKAGE_INIT@
+set(FastAndFourier_CHIRP_RUNTIME_API 1)
+set(FastAndFourier_ChirpRuntime_FOUND TRUE)
+set(FastAndFourier_Transforms_FOUND @FAF_TRANSFORMS_FOUND@)
+include("${CMAKE_CURRENT_LIST_DIR}/FastAndFourierTargets.cmake")
+if(NOT TARGET fastandfourier)
+    add_library(fastandfourier ALIAS FastAndFourier::fastandfourier)
+endif()
+# An existing parent target wins. Advertise its actual capabilities, rather
+# than those of a different installed binary whose targets were skipped.
+get_target_property(_faf_runtime FastAndFourier::fastandfourier CHIRP_RUNTIME_API)
+get_target_property(_faf_transforms FastAndFourier::fastandfourier FAF_TRANSFORMS)
+set(FastAndFourier_ChirpRuntime_FOUND FALSE)
+set(FastAndFourier_Transforms_FOUND FALSE)
+if(_faf_runtime STREQUAL "1")
+    set(FastAndFourier_ChirpRuntime_FOUND TRUE)
+endif()
+if(_faf_transforms STREQUAL "1")
+    set(FastAndFourier_Transforms_FOUND TRUE)
+endif()
+check_required_components(FastAndFourier)

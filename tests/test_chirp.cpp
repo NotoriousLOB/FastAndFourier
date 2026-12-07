@@ -556,24 +556,17 @@ TEST(ChirpTest, ExecuteReduceSum) {
 TEST(ChirpTest, UnknownBuiltin) {
     ChirpRegistryGuard guard;
 
-    /* Unknown bare symbols compile as literals, not builtins. */
     faf_transform *t = chirp_compile("(pipeline (fft :size 64) definitely_not_a_builtin)");
-    ASSERT_NE(t, nullptr);
-    EXPECT_FALSE(has_opcode(t, FAF_CALL_BUILTIN));
-    faf_destroy_transform(t);
+    EXPECT_EQ(t, nullptr);
+    EXPECT_NE(std::strstr(faf_get_error(), "unknown operation"), nullptr);
 }
 
 TEST(ChirpTest, UnbalancedParens) {
     ChirpRegistryGuard guard;
 
-    /* The current parser emits a warning to stderr but returns a partial
-     * transform for unbalanced input. A recovered one-child (fft) pipeline
-     * is the standalone FFT create path. */
     faf_transform *t = chirp_compile("(pipeline (fft :size 64)");
-    ASSERT_NE(t, nullptr);
-    EXPECT_EQ(t->n, 64u);
-    EXPECT_NE(t->execute_func, nullptr);
-    faf_destroy_transform(t);
+    EXPECT_EQ(t, nullptr);
+    EXPECT_NE(std::strstr(faf_get_error(), "missing"), nullptr);
 }
 
 TEST(ChirpTest, EmptyProgram) {

@@ -49,6 +49,21 @@ The case for FastAndFourier is different: you want transforms you can *compose, 
 
 ---
 
+## What's new in 1.3.0
+
+- **Stateful Chirp audio programs.** `chirp_runtime.h` compiles owned native
+  audio pipelines with lock-free external controls (`@name`), snapshotted once
+  per block. See [Stateful Chirp audio](#stateful-chirp-audio-and-external-controls)
+  and [docs/CHIRP_CONTROLS.md](docs/CHIRP_CONTROLS.md).
+- **Installable CMake package with components.** `find_package(FastAndFourier
+  1.3 COMPONENTS ChirpRuntime Transforms)`; a dependency-free runtime-only
+  build (`FAF_BUILD_CHIRP_TESTS`) and an optional Chirp DSP collection
+  (`FAF_ENABLE_DSP`, [docs/CHIRP_DSP.md](docs/CHIRP_DSP.md)).
+- **Stricter Chirp parsing.** Unknown bare symbols and unbalanced input now
+  fail with an error instead of compiling to literals or a recovered partial
+  transform. Check `faf_get_error()` if a script that used to compile now
+  returns NULL.
+
 ## What's new in 1.1.0
 
 - **CWT / CQT filter bank.** `faf_create_cwt` builds an analytic, zero-phase,
@@ -432,3 +447,52 @@ MIT — see [LICENSE](LICENSE). Take it racing.
 ## Acknowledgments
 
 Family matters, and this one has roots: Cooley and Tukey for the algorithm; FFTW, Intel IPP, and Apple vDSP for showing what fast looks like; GNU Lightning and LLVM ORC for the JIT inspiration; and the libraries we benchmark against — [KissFFT](https://github.com/mborgerding/kissfft), [FFTW3](http://www.fftw.org/), [PocketFFT](https://github.com/mreineck/pocketfft), [MinFFT](https://github.com/aimukhin/minfft), [muFFT](https://github.com/Themaister/muFFT), and [NotoriousFFT](https://github.com/NotoriousLOB/Notorious-FFT) — for keeping the timing sheets honest.
+
+## Stateful Chirp audio and external controls
+
+FastAndFourier 1.3 adds owned native audio programs and lock-free external
+control cells through `chirp_runtime.h`:
+
+```scheme
+(pipeline
+  (oscillator :freq @hz :slew 0.01)
+  (gain :value @level :slew 0.02))
+```
+
+A hardware callback, UI thread or coroutine can call `chirp_control_set(hz,
+880.0)` on its retained handle. Programs snapshot bound controls once per
+processing block. Operator state and controls remain alive until their last
+owner releases them, including after the compiler context is closed.
+
+See [the control/ownership API and runnable examples](docs/CHIRP_CONTROLS.md).
+The native audio API and existing transform API have separate typed handles;
+`chirp_compile()` continues to compile FFT/DWT/CWT and legacy callbacks.
+Malformed or unknown forms now return errors instead of identity operations.
+
+For an offline build of the dependency-free runtime tests:
+
+```sh
+cmake -S . -B build-controls -DCMAKE_BUILD_TYPE=Debug \
+  -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF -DBUILD_EXAMPLES=OFF \
+  -DBUILD_DOCS=OFF -DFAF_BUILD_CHIRP_TESTS=ON
+cmake --build build-controls
+ctest --test-dir build-controls --output-on-failure
+```
+
+The full GoogleTest suite uses a supplied/installed GTest 1.14, an explicit
+`FETCHCONTENT_SOURCE_DIR_GOOGLETEST`, or opt-in `FAF_FETCH_TEST_DEPS=ON` at a
+pinned commit. Build-type flags are preserved; sanitizers and
+`FAF_ENABLE_NATIVE` are explicit options. The library does not force fast
+math, native ISA flags or Debug sanitizers. This native binding API is alpha;
+consumers/plugins need matching headers and a rebuild.
+
+
+## Optional Chirp DSP collection
+
+`FAF_ENABLE_DSP=ON` enables selected `FAF_DSP_FX`, `PHY`, `IO`, `FFT`, `BINDINGS`
+and `INTEGRATIONS` components. Supply `FAF_DSP_SOURCE_DIR` for a checkout or
+initialized submodule; installed `chirp-dsp` components are also accepted.
+Fetching is opt-in via `FAF_FETCH_DSP`, with a full archive SHA256 or immutable
+40-character Git commit. No published collection URL is assumed before release.
+The existing FAF target is reused, preventing a second runtime dependency.
+See [collection structure and commands](docs/CHIRP_DSP.md).

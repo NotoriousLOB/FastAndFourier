@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(FastAndFourier VERSION 1.2.0 LANGUAGES C CXX)
+project(FastAndFourier VERSION 1.3.0 LANGUAGES C CXX)
 
 # C Standard
 set(CMAKE_C_STANDARD 11)
@@ -7,11 +7,22 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# The native compiler/control runtime can be built without the POSIX VM/JIT.
+option(FAF_RUNTIME_ONLY "Build only the native Chirp compiler/control runtime" OFF)
+if(FAF_RUNTIME_ONLY)
+    include(cmake/ChirpRuntimeOnly.cmake)
+    return()
+endif()
+
 # Build options
 option(BUILD_TESTS "Build test suite" ON)
 option(BUILD_BENCHMARKS "Build benchmarks" ON)
 option(BUILD_EXAMPLES "Build examples" ON)
 option(BUILD_DOCS "Build documentation" ON)
+option(FAF_BUILD_CHIRP_FUZZER "Build Clang libFuzzer native compiler harness" OFF)
+option(FAF_ENABLE_NATIVE "Enable host-specific ISA flags for local benchmarks" OFF)
+option(FAF_FETCH_TEST_DEPS "Allow pinned GoogleTest download" OFF)
+option(FAF_BUILD_CHIRP_TESTS "Build dependency-free Chirp runtime tests" ${PROJECT_IS_TOP_LEVEL})
 option(ENABLE_COVERAGE "Enable code coverage" OFF)
 option(ENABLE_CUDA "Enable CUDA support" OFF)
 option(ENABLE_FP8 "Enable FP8 precision" ON)
@@ -70,11 +81,12 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     set(ARCH_NAME "aarch64")
 endif()
 
-# Compiler flags
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wpedantic")
-set(CMAKE_C_FLAGS_DEBUG "-g -O0 -fsanitize=address,undefined")
-set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG -ffast-math -funroll-loops -march=native")
-set(CMAKE_C_FLAGS_RELWITHDEBINFO "-O2 -g -DNDEBUG -march=native")
+# Keep caller build-type flags and IEEE behavior. Sanitizers are explicit.
+add_compile_options(-Wall -Wextra -Wpedantic)
+set(_FAF_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS}")
+if(FAF_ENABLE_NATIVE)
+    set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -march=native")
+endif()
 
 # Coverage flags
 if(ENABLE_COVERAGE)
@@ -84,8 +96,6 @@ endif()
 
 # Architecture-specific flags
 if(ARCH_X86_64)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=native")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native")
     add_compile_definitions(FAF_ARCH_X86_64)
     
     # Check for AVX512
@@ -116,7 +126,6 @@ if(ARCH_X86_64)
     endif()
     
 elseif(ARCH_AARCH64)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=native")
     add_compile_definitions(FAF_ARCH_AARCH64)
     
     # Check for SVE
@@ -137,6 +146,8 @@ elseif(ARCH_AARCH64)
         add_compile_definitions(FAF_HAVE_NEON)
     endif()
 endif()
+
+set(CMAKE_REQUIRED_FLAGS "${_FAF_REQUIRED_FLAGS}")
 
 # CUDA setup
 set(CUDA_FOUND FALSE)
@@ -182,8 +193,7 @@ if(FASTANDFOURIER_SINGLE_HEADER)
 endif()
 
 # Include directories
-include_directories(${CMAKE_SOURCE_DIR}/include)
-include_directories(${CMAKE_SOURCE_DIR}/src)
+
 
 # Source files
 set(FAF_CORE_SOURCES
@@ -198,6 +208,9 @@ set(FAF_CORE_SOURCES
     src/faf_fft_stage.c
     src/faf_pipeline.c
     src/chirp.c
+    src/chirp_runtime.c
+    src/chirp_parser.c
+    src/chirp_compile_native.c
     src/chirp_builtins.c
     src/faf_cwt.c
     src/faf_cwt_wavelets.c
@@ -244,12 +257,26 @@ list(APPEND FAF_CORE_SOURCES ${FAF_JIT_SOURCES})
 
 # Main library
 add_library(fastandfourier STATIC ${FAF_CORE_SOURCES})
+add_library(FastAndFourier::fastandfourier ALIAS fastandfourier)
+target_include_directories(fastandfourier PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include> PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(FAF_ENABLE_NATIVE)
+    target_compile_options(fastandfourier PRIVATE -march=native)
+endif()
+# The new parser/control code is strict C11 with checked finite arithmetic.
+set_source_files_properties(src/chirp.c src/chirp_runtime.c src/chirp_parser.c src/chirp_compile_native.c PROPERTIES
+    COMPILE_DEFINITIONS _POSIX_C_SOURCE=200809L
+    COMPILE_OPTIONS "-std=c11;-fno-fast-math;-Werror")
 
 # Set library properties
 set_target_properties(fastandfourier PROPERTIES
+    CHIRP_RUNTIME_API 1
+    FAF_TRANSFORMS 1
+    EXPORT_PROPERTIES "CHIRP_RUNTIME_API;FAF_TRANSFORMS"
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}
-    PUBLIC_HEADER "include/faf.h;include/fastandfourier.h;include/chirp.h;include/chirp_builtins.h"
+    PUBLIC_HEADER "include/faf.h;include/fastandfourier.h;include/chirp.h;include/chirp_runtime.h;include/chirp_builtins.h"
     C_STANDARD 11
     C_STANDARD_REQUIRED ON
     POSITION_INDEPENDENT_CODE ON
@@ -257,15 +284,21 @@ set_target_properties(fastandfourier PROPERTIES
 
 # Link libraries
 if(CUDA_FOUND)
-    target_link_libraries(fastandfourier CUDA::toolkit)
+    target_link_libraries(fastandfourier PUBLIC CUDA::toolkit)
 endif()
 
 if(UNIX AND NOT APPLE)
-    target_link_libraries(fastandfourier m dl pthread)
+    target_link_libraries(fastandfourier PUBLIC m dl pthread)
 elseif(APPLE)
-    target_link_libraries(fastandfourier m pthread)
-elseif(WIN32)
-    target_link_libraries(fastandfourier)
+    target_link_libraries(fastandfourier PUBLIC m pthread)
+endif()
+
+# Some C11 targets need libatomic even to report that 64-bit cells are not
+# lock-free. Keep that dependency explicit and transitive for static users.
+check_c_source_compiles("#include <stdatomic.h>\n#include <stdint.h>\nint main(void){_Atomic uint64_t x=0; atomic_store(&x,1); return (int)atomic_load(&x)+atomic_is_lock_free(&x);}" FAF_ATOMICS_LINK)
+if(NOT FAF_ATOMICS_LINK)
+    find_library(FAF_ATOMIC_LIBRARY atomic REQUIRED)
+    target_link_libraries(fastandfourier PUBLIC "${FAF_ATOMIC_LIBRARY}")
 endif()
 
 # Examples
@@ -277,6 +310,22 @@ endif()
 if(BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(FAF_BUILD_CHIRP_TESTS)
+    enable_testing()
+    add_subdirectory(tests/chirp_runtime)
+endif()
+
+if(FAF_BUILD_CHIRP_FUZZER)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "FAF_BUILD_CHIRP_FUZZER requires Clang")
+    endif()
+    target_compile_options(fastandfourier PRIVATE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+    add_executable(fuzz_chirp_program tests/chirp_runtime/fuzz/fuzz_program.c)
+    target_link_libraries(fuzz_chirp_program PRIVATE fastandfourier)
+    target_compile_options(fuzz_chirp_program PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_options(fuzz_chirp_program PRIVATE -fsanitize=fuzzer,address,undefined)
 endif()
 
 # Benchmarks
@@ -300,23 +349,25 @@ if(BUILD_DOCS)
 endif()
 
 # Install
-install(TARGETS fastandfourier
+include(GNUInstallDirs)
+install(TARGETS fastandfourier EXPORT FastAndFourierTargets
     LIBRARY DESTINATION lib
     ARCHIVE DESTINATION lib
     PUBLIC_HEADER DESTINATION include
 )
 
-# Package config
+# Relocatable installed targets; retain the original package/version names.
+set(FAF_TRANSFORMS_FOUND TRUE)
+configure_package_config_file(cmake/FastAndFourierConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/FastAndFourierConfig.cmake"
+    INSTALL_DESTINATION lib/cmake/FastAndFourier)
 write_basic_package_version_file(
-    "${CMAKE_BINARY_DIR}/FastAndFourierConfigVersion.cmake"
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
-)
-
-install(FILES
-    "${CMAKE_BINARY_DIR}/FastAndFourierConfigVersion.cmake"
-    DESTINATION lib/cmake/FastAndFourier
-)
+    "${CMAKE_CURRENT_BINARY_DIR}/FastAndFourierConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+install(EXPORT FastAndFourierTargets NAMESPACE FastAndFourier:: DESTINATION lib/cmake/FastAndFourier)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/FastAndFourierConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/FastAndFourierConfigVersion.cmake"
+    cmake/fastandfourier-config.cmake DESTINATION lib/cmake/FastAndFourier)
 
 # Print configuration summary
 message(STATUS "")
@@ -337,3 +388,7 @@ message(STATUS "  AVX2: ${HAVE_AVX2}")
 message(STATUS "  SSE4.2: ${HAVE_SSE42}")
 message(STATUS "")
 
+
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/FastAndFourier)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ChirpDSP.cmake")
